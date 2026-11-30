@@ -7,6 +7,7 @@ installed; otherwise the same loop runs in the terminal.
 """
 
 import asyncio
+import datetime
 import glob
 import json
 import os
@@ -22,14 +23,16 @@ RANK = {"idle": 0, "working": 1, "error": 2, "attention": 3}
 BYTE = {name: value for value, name in enumerate(("idle", "working", "error", "attention"))}
 TIMEOUT_S = 15 * 60
 # A "working" session with no events for this long falls back to idle.
-# Stop events can be lost (interrupted turns, a background command that
-# finishes after its turn ended) and must not pin the lamp at "working"
-# for the full TIMEOUT_S. CodeBuddy avoids this limit while a turn is
-# genuinely active by sending heartbeat refreshes (see hook_report.py);
-# the TTL is only the failsafe if that heartbeat dies. Attention keeps
-# the long TTL: a question can legitimately wait on the user for a long
-# time.
+# Stop events can be lost, and a background command can finish after its
+# turn ended; neither may pin the lamp for the full TIMEOUT_S. A live turn
+# survives the TTL through heartbeat refreshes. Attention keeps the long
+# TTL: a question can legitimately wait on the user for a long time.
+# While that card is still the latest log line, the watcher re-posts it.
 WORKING_TIMEOUT_S = int(os.environ.get("AGENTLAMP_WORKING_TTL_S", "180"))
+ATTENTION_REFRESH_S = 25
+# A card whose close line never arrives must not hold attention forever.
+ATTENTION_HOLD_S = 12 * 60 * 60
+BLE_RESEND_S = 2.0
 STATE_TTL = {
     "idle": 0,
     "working": WORKING_TIMEOUT_S,
@@ -41,14 +44,39 @@ PORT = 8765
 CURSOR_LOG_GLOB = os.path.expanduser(
     "~/Library/Application Support/Cursor/logs/*/window*/renderer.log"
 )
-CURSOR_APPROVAL_RE = re.compile(
-    r'Released wakelock .* reason="user-approval-requested" '
-    r"composerId=([A-Za-z0-9-]+)"
+# More specific reasons come first. reason="agent-loop" does not match
+# reason="agent-loop-resumed" because the patterns require the closing quote.
+CURSOR_LOG_RULES = (
+    (
+        re.compile(
+            r'Released wakelock .* reason="user-approval-requested" '
+            r"composerId=([A-Za-z0-9-]+)"
+        ),
+        "attention",
+    ),
+    (
+        re.compile(
+            r'Acquired wakelock .* reason="agent-loop-resumed" '
+            r"composerId=([A-Za-z0-9-]+)"
+        ),
+        "working",
+    ),
+    (
+        re.compile(
+            r'Acquired wakelock .* reason="agent-loop" '
+            r"composerId=([A-Za-z0-9-]+)"
+        ),
+        "working",
+    ),
+    (
+        re.compile(
+            r'Released wakelock .* reason="generation-ended" '
+            r"composerId=([A-Za-z0-9-]+)"
+        ),
+        "idle",
+    ),
 )
-CURSOR_RESUMED_RE = re.compile(
-    r'Acquired wakelock .* reason="agent-loop-resumed" '
-    r"composerId=([A-Za-z0-9-]+)"
-)
+LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} [0-9:.]+)")
 
 
 class LampState:
@@ -59,34 +87,164 @@ class LampState:
         # Monotonic time of the last accepted hook event, per app. Used to
         # show how long since each app last reported (visible in the menu).
         self._last_event = {app: None for app in APPS}
+        # Wall time of an explicit idle, so a late event from that turn
+        # cannot reopen it. Wildcard idle also seals heartbeats for the app.
+        self._closed_wall = {app: {} for app in APPS}
+        self._app_closed_wall = {app: None for app in APPS}
+        self._hb_block = {app: set() for app in APPS}
+        self._hb_open = {app: set() for app in APPS}
+        self._sealed = {app: False for app in APPS}
+        self._seq = 0
         self.linked = False
         self.echo = b""
 
-    def event(self, app, session, state, heartbeat=False):
+    def event(self, app, session, state, heartbeat=False, refresh=False, activity=False, ts=None):
+        """Record one session transition.
+
+        ``ts`` is the wall time the event happened, not when it arrived.
+        An event older than the session's last explicit transition is
+        ignored. Three soft modes do not blindly assign ``state``:
+
+        - ``heartbeat`` refreshes a live session, may raise its rank, and
+          may recreate a session that expired. It does not recreate a
+          session that was explicitly closed.
+        - ``refresh`` bumps the TTL of a session that still exists. It
+          never creates one and never downgrades attention or error.
+        - ``activity`` reports that a tool is running. It may open a
+          closed session when ``ts`` is newer (a child that kept going)
+          but it does not downgrade attention or error.
+        """
         if app not in APPS or state not in RANK or not session:
             return False
-        if heartbeat and (state == "idle" or session == "*"):
+        modes = (heartbeat, refresh, activity)
+        if sum(bool(mode) for mode in modes) > 1:
+            return False
+        if any(modes) and (state == "idle" or session == "*"):
+            return False
+        if session == "*" and state != "idle":
             return False
         now = time.monotonic()
         with self._lock:
-            self._last_event[app] = now
-            bucket = self._sessions[app]
-            if state == "idle":
-                if session == "*":
-                    bucket.clear()
-                else:
-                    bucket.pop(session, None)
-            else:
-                if session == "*":
-                    return False
-                if heartbeat and session in bucket:
-                    # A heartbeat proves the turn is still alive, but it
-                    # must not downgrade a session that has since moved
-                    # to attention or error: only refresh its timestamp.
-                    state = bucket[session][0]
-                bucket[session] = (state, now)
+            wall = self._coerce_wall(ts)
+            self._apply(app, session, state, now, wall, heartbeat, refresh, activity)
             self._expire(now)
         return True
+
+    def _coerce_wall(self, ts):
+        if ts is not None:
+            try:
+                wall = float(ts)
+            except (TypeError, ValueError):
+                wall = None
+            else:
+                if wall == wall and wall not in (float("inf"), float("-inf")):
+                    return wall
+        # Calls without a timestamp stay ordered inside this process.
+        self._seq += 1
+        return time.time() + self._seq * 1e-6
+
+    def _apply(self, app, session, state, now, wall, heartbeat, refresh, activity):
+        bucket = self._sessions[app]
+        if state == "idle":
+            self._apply_idle(app, session, bucket, now, wall)
+            return
+        if self._is_stale(app, session, wall):
+            return
+        if refresh:
+            self._refresh(app, session, bucket, now)
+            return
+        if heartbeat:
+            self._heartbeat(app, session, state, bucket, now, wall)
+            return
+        if activity:
+            self._activity(app, session, state, bucket, now, wall)
+            return
+        self._assign(app, session, state, now, wall)
+
+    def _apply_idle(self, app, session, bucket, now, wall):
+        if session == "*":
+            prev = self._app_closed_wall[app]
+            if prev is not None and wall < prev:
+                return
+            self._app_closed_wall[app] = wall
+            for key in bucket:
+                self._closed_wall[app][key] = wall
+            bucket.clear()
+            self._sealed[app] = True
+            self._hb_open[app].clear()
+            self._hb_block[app].clear()
+            self._last_event[app] = now
+            return
+        current = bucket.get(session)
+        if current is not None and wall < _wall_of(current):
+            return
+        prev = self._closed_wall[app].get(session)
+        if current is None and prev is not None and wall <= prev:
+            return
+        bucket.pop(session, None)
+        self._closed_wall[app][session] = wall
+        self._hb_block[app].add(session)
+        self._hb_open[app].discard(session)
+        self._last_event[app] = now
+
+    def _is_stale(self, app, session, wall):
+        closed = self._closed_wall[app].get(session)
+        if closed is not None and wall <= closed:
+            return True
+        app_closed = self._app_closed_wall[app]
+        if app_closed is not None and wall <= app_closed:
+            return True
+        current = self._sessions[app].get(session)
+        if current is not None and wall < _wall_of(current):
+            return True
+        return False
+
+    def _refresh(self, app, session, bucket, now):
+        current = bucket.get(session)
+        if current is None:
+            return
+        state, _seen, wall = _parts(current)
+        bucket[session] = (state, now, wall)
+        self._last_event[app] = now
+
+    def _heartbeat(self, app, session, state, bucket, now, wall):
+        current = bucket.get(session)
+        if current is not None:
+            if wall < _wall_of(current):
+                return
+            held, _seen, held_wall = _parts(current)
+            if RANK[state] > RANK[held]:
+                held = state
+            # Leave the explicit-transition wall alone so a log line that
+            # happened before this refresh can still clear the session.
+            bucket[session] = (held, now, held_wall)
+            self._last_event[app] = now
+            return
+        if not self._heartbeat_may_create(app, session):
+            return
+        self._assign(app, session, state, now, wall)
+
+    def _heartbeat_may_create(self, app, session):
+        if session in self._hb_block[app]:
+            return False
+        if self._sealed[app] and session not in self._hb_open[app]:
+            return False
+        return True
+
+    def _activity(self, app, session, state, bucket, now, wall):
+        current = bucket.get(session)
+        if current is not None and RANK[_parts(current)[0]] > RANK[state]:
+            held, _seen, held_wall = _parts(current)
+            bucket[session] = (held, now, held_wall)
+            self._last_event[app] = now
+            return
+        self._assign(app, session, state, now, wall)
+
+    def _assign(self, app, session, state, now, wall):
+        self._sessions[app][session] = (state, now, wall)
+        self._hb_block[app].discard(session)
+        self._hb_open[app].add(session)
+        self._last_event[app] = now
 
     def set_override(self, app, state):
         if app not in APPS:
@@ -129,9 +287,8 @@ class LampState:
                             "state": state,
                             "age_s": round(now - seen, 1),
                         }
-                        for key, (state, seen) in sorted(
-                            self._sessions[app].items()
-                        )
+                        for key, item in sorted(self._sessions[app].items())
+                        for state, seen, _wall in [_parts(item)]
                     ]
                     for app in APPS
                 },
@@ -147,12 +304,16 @@ class LampState:
         with self._lock:
             self.echo = bytes(data)
 
+    def echoed(self):
+        with self._lock:
+            return self.echo
+
     def _expire(self, now):
         for bucket in self._sessions.values():
             stale = [
                 key
-                for key, (state, seen) in bucket.items()
-                if now - seen > STATE_TTL.get(state, TIMEOUT_S)
+                for key, item in bucket.items()
+                if now - _parts(item)[1] > STATE_TTL.get(_parts(item)[0], TIMEOUT_S)
             ]
             for key in stale:
                 del bucket[key]
@@ -161,62 +322,159 @@ class LampState:
         if self._override[app] is not None:
             return self._override[app]
         best = "idle"
-        for state, _seen in self._sessions[app].values():
+        for item in self._sessions[app].values():
+            state = _parts(item)[0]
             if RANK[state] > RANK[best]:
                 best = state
         return best
 
 
+def _parts(item):
+    """Return ``(state, monotonic_seen, wall)`` for a stored session."""
+    wall = item[2] if len(item) > 2 else 0.0
+    return item[0], item[1], wall
+
+
+def _wall_of(item):
+    return _parts(item)[2]
+
+
 LAMP = LampState()
 
 
-def cursor_log_event(line):
-    """Return ``(session, state)`` for a Cursor approval lifecycle log line.
-
-    Cursor's public hooks do not expose native approval-card state. The local
-    renderer log does: it releases the agent-loop wakelock while an approval
-    card is waiting and reacquires it once the user answers.
-    """
-    match = CURSOR_APPROVAL_RE.search(line)
-    if match:
-        return match.group(1), "attention"
-    match = CURSOR_RESUMED_RE.search(line)
-    if match:
-        return match.group(1), "working"
+def log_line_epoch(line):
+    """Parse a leading ``YYYY-MM-DD HH:MM:SS.mmm`` as a local-time epoch."""
+    match = LOG_TS_RE.match(line)
+    if not match:
+        return None
+    text = match.group(1)
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.datetime.strptime(text, fmt).timestamp()
+        except ValueError:
+            continue
     return None
 
 
+def cursor_log_event(line):
+    """Return ``(session, state, wall_ts)`` for one Cursor wakelock line.
+
+    ``agent-loop`` and ``agent-loop-resumed`` are working, an approval card
+    is attention, and ``generation-ended`` is idle. ``wall_ts`` is taken
+    from the line so a delayed read cannot override a newer transition.
+    """
+    for pattern, state in CURSOR_LOG_RULES:
+        match = pattern.search(line)
+        if match:
+            return match.group(1), state, log_line_epoch(line)
+    return None
+
+
+def take_complete_lines(buffer):
+    """Split ``buffer`` into newline-terminated lines and a leftover tail."""
+    if not buffer:
+        return [], ""
+    if buffer.endswith("\n"):
+        return buffer.splitlines(keepends=True), ""
+    split = buffer.rfind("\n")
+    if split < 0:
+        return [], buffer
+    head = buffer[: split + 1]
+    return head.splitlines(keepends=True), buffer[split + 1 :]
+
+
+def latest_log_events(lines, parse):
+    """Keep the last parsed event for each session, in first-seen order."""
+    order = []
+    latest = {}
+    for line in lines:
+        event = parse(line)
+        if event is None:
+            continue
+        session = event[0]
+        if session not in latest:
+            order.append(session)
+        latest[session] = event
+    return [latest[key] for key in order]
+
+
+class LogTail:
+    """Byte-offset tail that does not consume a partial trailing line."""
+
+    def __init__(self):
+        self.offset = {}
+        self.carry = {}
+
+    def drop(self, path):
+        self.offset.pop(path, None)
+        self.carry.pop(path, None)
+
+    def poll(self, path):
+        """Return ``(lines, history)``.
+
+        ``history`` is true the first time ``path`` is seen and whenever the
+        file shrinks. Those lines are a backlog to fold, not a live tail.
+        """
+        with open(path, "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            first = path not in self.offset
+            if first or size < self.offset[path]:
+                self.offset[path] = 0
+                self.carry[path] = b""
+                history = True
+            else:
+                history = False
+            stream.seek(self.offset[path])
+            raw = stream.read()
+            self.offset[path] = stream.tell()
+        # Keep the tail as bytes so a multibyte character split across
+        # reads (CodeBuddy's arrow, for example) is not decoded early.
+        data = self.carry.get(path, b"") + raw
+        split = data.rfind(b"\n")
+        if split < 0:
+            self.carry[path] = data
+            return [], history
+        complete = data[: split + 1]
+        self.carry[path] = data[split + 1 :]
+        text = complete.decode("utf-8", "replace")
+        return text.splitlines(keepends=True), history
+
+
 def watch_cursor_logs():
-    """Follow current Cursor renderer logs without replaying old approvals."""
-    offsets = {}
-    initialized = False
+    """Follow Cursor renderer logs and keep the lamp on the latest generation."""
+    tail = LogTail()
+    pending = {}  # session -> (opened, last refresh), monotonic
     while True:
         paths = set(glob.glob(CURSOR_LOG_GLOB))
-        for stale in set(offsets) - paths:
-            del offsets[stale]
+        for stale in set(tail.offset) - paths:
+            tail.drop(stale)
         for path in paths:
             try:
-                size = os.path.getsize(path)
-                if path not in offsets:
-                    # Existing files may contain old unanswered cards. Start
-                    # at EOF on initial startup; newly-created logs start at 0.
-                    offsets[path] = size if not initialized else 0
-                elif size < offsets[path]:
-                    offsets[path] = 0
-                with open(path, errors="replace") as stream:
-                    stream.seek(offsets[path])
-                    while True:
-                        line = stream.readline()
-                        if not line:
-                            break
-                        event = cursor_log_event(line)
-                        if event is not None:
-                            session, state = event
-                            LAMP.event("cursor", session, state)
-                    offsets[path] = stream.tell()
+                lines, history = tail.poll(path)
             except OSError:
                 continue
-        initialized = True
+            if history:
+                events = latest_log_events(lines, cursor_log_event)
+            else:
+                events = [event for event in (cursor_log_event(line) for line in lines) if event]
+            for session, state, ts in events:
+                LAMP.event("cursor", session, state, ts=ts)
+                if state == "attention":
+                    opened = pending.get(session, (time.monotonic(),))[0]
+                    pending[session] = (opened, time.monotonic())
+                else:
+                    pending.pop(session, None)
+        now = time.monotonic()
+        for session, (opened, refreshed) in list(pending.items()):
+            if now - opened > ATTENTION_HOLD_S:
+                pending.pop(session, None)
+                continue
+            if now - refreshed > ATTENTION_REFRESH_S:
+                # Heartbeat: extend a card that is still open, and do not
+                # recreate one that Stop already closed.
+                LAMP.event("cursor", session, "attention", heartbeat=True)
+                pending[session] = (opened, now)
         time.sleep(0.5)
 
 
@@ -244,11 +502,19 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": "bad json"})
             return
         if self.path == "/event":
+            ts = body.get("ts")
+            try:
+                ts = float(ts) if ts is not None else None
+            except (TypeError, ValueError):
+                ts = None
             ok = LAMP.event(
                 body.get("app"),
                 str(body.get("session") or ""),
                 body.get("state"),
                 heartbeat=body.get("heartbeat") is True,
+                refresh=body.get("refresh") is True,
+                activity=body.get("activity") is True,
+                ts=ts,
             )
             self._send(200 if ok else 400, LAMP.snapshot())
             return
@@ -293,12 +559,23 @@ async def ble_loop():
 
                 await client.start_notify(CHAR_UUID, on_notify)
                 last = None
+                last_write = 0.0
                 while client.is_connected:
                     payload = LAMP.payload()
-                    if payload != last:
+                    echo = LAMP.echoed()
+                    now_m = time.monotonic()
+                    changed = payload != last
+                    mismatch = len(echo) == 3 and echo != payload
+                    due = now_m - last_write >= BLE_RESEND_S
+                    # A changed payload is written immediately. A mismatched
+                    # echo or a 2s keepalive is written too, so a dropped
+                    # apply cannot stick until the next agent transition.
+                    if changed or ((mismatch or due) and now_m - last_write >= 0.5):
                         await client.write_gatt_char(CHAR_UUID, payload, response=True)
+                        if changed:
+                            print("wrote", list(payload), flush=True)
                         last = payload
-                        print("wrote", list(payload), flush=True)
+                        last_write = now_m
                     await asyncio.sleep(0.25)
         except Exception as exc:
             LAMP.set_linked(False)

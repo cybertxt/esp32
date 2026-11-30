@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 import time
 import unittest
 
@@ -162,6 +163,90 @@ class LampStateTests(unittest.TestCase):
         self.assertLess(snap["ages"]["cursor"], 2)
         lamp.note_echo(b"\x01\x00\x00")
         self.assertEqual(lamp.snapshot()["echo"], [1, 0, 0])
+        self.assertEqual(lamp.echoed(), b"\x01\x00\x00")
+
+    def test_refresh_does_not_create_or_downgrade(self):
+        lamp = bridge.LampState()
+        self.assertTrue(lamp.event("cursor", "a", "working", refresh=True, ts=10))
+        self.assertEqual(lamp.snapshot()["apps"]["cursor"], "idle")
+        lamp.event("cursor", "a", "attention", ts=20)
+        with lamp._lock:
+            state, _seen, wall = lamp._sessions["cursor"]["a"]
+            lamp._sessions["cursor"]["a"] = (
+                state,
+                time.monotonic() - 30,
+                wall,
+            )
+        self.assertTrue(lamp.event("cursor", "a", "working", refresh=True, ts=30))
+        snap = lamp.snapshot()
+        self.assertEqual(snap["apps"]["cursor"], "attention")
+        self.assertLess(snap["sessions"]["cursor"][0]["age_s"], 2)
+
+    def test_closed_session_rejects_late_events(self):
+        lamp = bridge.LampState()
+        lamp.event("cursor", "a", "working", ts=100)
+        lamp.event("cursor", "a", "idle", ts=200)
+        # A shell that exits after Stop, and a heartbeat still in flight.
+        self.assertTrue(lamp.event("cursor", "a", "working", refresh=True, ts=300))
+        self.assertTrue(
+            lamp.event("cursor", "a", "working", heartbeat=True, ts=300)
+        )
+        self.assertTrue(lamp.event("cursor", "a", "working", activity=True, ts=150))
+        self.assertEqual(lamp.snapshot()["apps"]["cursor"], "idle")
+        # A newer turn, and a child that really kept working, may open it.
+        self.assertTrue(lamp.event("cursor", "a", "working", ts=400))
+        self.assertEqual(lamp.snapshot()["apps"]["cursor"], "working")
+
+    def test_wildcard_close_blocks_heartbeat_until_activity(self):
+        lamp = bridge.LampState()
+        lamp.event("codebuddy", "child", "working", ts=100)
+        lamp.event("codebuddy", "*", "idle", ts=200)
+        self.assertTrue(
+            lamp.event("codebuddy", "child", "working", heartbeat=True, ts=300)
+        )
+        self.assertEqual(lamp.snapshot()["apps"]["codebuddy"], "idle")
+        self.assertTrue(
+            lamp.event("codebuddy", "child", "working", activity=True, ts=300)
+        )
+        self.assertEqual(lamp.snapshot()["apps"]["codebuddy"], "working")
+
+    def test_activity_does_not_downgrade_attention(self):
+        lamp = bridge.LampState()
+        lamp.event("codebuddy", "cb", "attention", ts=100)
+        self.assertTrue(
+            lamp.event("codebuddy", "cb", "working", activity=True, ts=200)
+        )
+        self.assertEqual(lamp.snapshot()["apps"]["codebuddy"], "attention")
+        lamp.event("codebuddy", "cb", "working", ts=300)
+        self.assertEqual(lamp.snapshot()["apps"]["codebuddy"], "working")
+
+    def test_heartbeat_attention_can_raise_and_cannot_override_newer(self):
+        lamp = bridge.LampState()
+        lamp.event("codebuddy", "cb", "working", ts=100)
+        lamp.event("codebuddy", "cb", "attention", heartbeat=True, ts=200)
+        self.assertEqual(lamp.snapshot()["apps"]["codebuddy"], "attention")
+        lamp.event("codebuddy", "cb", "working", ts=300)
+        lamp.event("codebuddy", "cb", "attention", heartbeat=True, ts=250)
+        self.assertEqual(lamp.snapshot()["apps"]["codebuddy"], "working")
+
+    def test_older_explicit_event_does_not_override(self):
+        lamp = bridge.LampState()
+        lamp.event("codex", "c", "attention", ts=200)
+        lamp.event("codex", "c", "working", ts=100)
+        self.assertEqual(lamp.snapshot()["apps"]["codex"], "attention")
+        lamp.event("codex", "c", "working", ts=300)
+        self.assertEqual(lamp.snapshot()["apps"]["codex"], "working")
+        lamp.event("codex", "c", "idle", ts=250)
+        self.assertEqual(lamp.snapshot()["apps"]["codex"], "working")
+
+    def test_modes_are_exclusive_and_cannot_idle(self):
+        lamp = bridge.LampState()
+        self.assertFalse(
+            lamp.event("cursor", "a", "working", heartbeat=True, refresh=True)
+        )
+        self.assertFalse(lamp.event("cursor", "a", "idle", refresh=True))
+        self.assertFalse(lamp.event("cursor", "*", "working", activity=True))
+        self.assertEqual(lamp.snapshot()["apps"]["cursor"], "idle")
 
 
 class CursorLogTests(unittest.TestCase):
@@ -171,9 +256,8 @@ class CursorLogTests(unittest.TestCase):
             'Released wakelock id=8 reason="user-approval-requested" '
             "composerId=abc123-def456\n"
         )
-        self.assertEqual(
-            bridge.cursor_log_event(line), ("abc123-def456", "attention")
-        )
+        session, state, _ts = bridge.cursor_log_event(line)
+        self.assertEqual((session, state), ("abc123-def456", "attention"))
 
     def test_agent_loop_resumed_maps_to_working(self):
         line = (
@@ -181,17 +265,104 @@ class CursorLogTests(unittest.TestCase):
             'Acquired wakelock id=9 reason="agent-loop-resumed" '
             "composerId=abc123-def456\n"
         )
-        self.assertEqual(
-            bridge.cursor_log_event(line), ("abc123-def456", "working")
-        )
+        session, state, ts = bridge.cursor_log_event(line)
+        self.assertEqual((session, state), ("abc123-def456", "working"))
+        self.assertIsInstance(ts, float)
 
-    def test_unrelated_wakelock_line_is_ignored(self):
+    def test_agent_loop_maps_to_working(self):
+        line = (
+            '2026-11-30 09:48:44.110 [info] [ComposerWakelockManager] '
+            'Acquired wakelock id=0 reason="agent-loop" '
+            "composerId=abc123-def456\n"
+        )
+        session, state, _ts = bridge.cursor_log_event(line)
+        self.assertEqual((session, state), ("abc123-def456", "working"))
+
+    def test_generation_ended_maps_to_idle(self):
         line = (
             '2026-10-26 11:49:59.000 [info] [ComposerWakelockManager] '
             'Released wakelock id=9 reason="generation-ended" '
             "composerId=abc123-def456\n"
         )
+        session, state, _ts = bridge.cursor_log_event(line)
+        self.assertEqual((session, state), ("abc123-def456", "idle"))
+
+    def test_unrelated_wakelock_line_is_ignored(self):
+        line = (
+            '2026-10-26 11:49:59.000 [info] [ComposerWakelockManager] '
+            'Released wakelock id=9 reason="generation-cancelled" '
+            "composerId=abc123-def456\n"
+        )
         self.assertIsNone(bridge.cursor_log_event(line))
+
+    def test_approval_line_carries_its_timestamp(self):
+        line = (
+            '2026-10-26 11:49:29.905 [info] [ComposerWakelockManager] '
+            'Released wakelock id=8 reason="user-approval-requested" '
+            "composerId=abc123-def456\n"
+        )
+        _session, state, ts = bridge.cursor_log_event(line)
+        self.assertEqual(state, "attention")
+        self.assertAlmostEqual(ts, bridge.log_line_epoch(line))
+
+    def test_latest_log_event_keeps_the_end_of_the_generation(self):
+        lines = [
+            '2026-10-26 11:49:06.882 [info] Acquired wakelock id=0 '
+            'reason="agent-loop" composerId=abc\n',
+            '2026-10-26 11:49:29.905 [info] Released wakelock id=0 '
+            'reason="user-approval-requested" composerId=abc\n',
+            '2026-10-26 11:49:33.374 [info] Acquired wakelock id=1 '
+            'reason="agent-loop-resumed" composerId=abc\n',
+            '2026-10-26 11:49:59.000 [info] Released wakelock id=1 '
+            'reason="generation-ended" composerId=abc\n',
+        ]
+        events = bridge.latest_log_events(lines, bridge.cursor_log_event)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][0], "abc")
+        self.assertEqual(events[0][1], "idle")
+
+
+class LogTailTests(unittest.TestCase):
+    def test_partial_line_is_held_until_newline(self):
+        self.assertEqual(bridge.take_complete_lines(""), ([], ""))
+        self.assertEqual(bridge.take_complete_lines("partial"), ([], "partial"))
+        lines, rest = bridge.take_complete_lines("partial line\nfull\n")
+        self.assertEqual(lines, ["partial line\n", "full\n"])
+        self.assertEqual(rest, "")
+        lines, rest = bridge.take_complete_lines("one\ntwo")
+        self.assertEqual(lines, ["one\n"])
+        self.assertEqual(rest, "two")
+
+    def test_tail_does_not_emit_a_partial_line_and_folds_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "renderer.log")
+            with open(path, "w") as handle:
+                handle.write("partial")
+            tail = bridge.LogTail()
+            lines, history = tail.poll(path)
+            self.assertTrue(history)
+            self.assertEqual(lines, [])
+            with open(path, "a") as handle:
+                handle.write(" line\nnext\n")
+            lines, history = tail.poll(path)
+            self.assertFalse(history)
+            self.assertEqual(lines, ["partial line\n", "next\n"])
+
+    def test_tail_rejoins_a_split_multibyte_character(self):
+        arrow = "→".encode()
+        self.assertEqual(len(arrow), 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "agent.log")
+            with open(path, "wb") as handle:
+                handle.write(b"running " + arrow[:1])
+            tail = bridge.LogTail()
+            lines, _history = tail.poll(path)
+            self.assertEqual(lines, [])
+            with open(path, "ab") as handle:
+                handle.write(arrow[1:] + b" waiting\n")
+            lines, history = tail.poll(path)
+            self.assertFalse(history)
+            self.assertEqual(lines, ["running → waiting\n"])
 
 
 if __name__ == "__main__":

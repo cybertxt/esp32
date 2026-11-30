@@ -46,8 +46,8 @@ flowchart LR
 ```
 
 1. A hook runs alongside the agent and POSTs one JSON event to the bridge. Local hooks use `http://127.0.0.1:8765/event`; remote hooks reach the same endpoint through the SSH tunnel described below. The Mac bridge also follows Cursor's local renderer log for the native approval-card lifecycle that Cursor hooks do not expose.
-2. [bridge.py](bridge.py) keeps a set of session ids per app. The byte it sends is the strongest state among that app’s sessions: attention, then error, then working, then idle. A quiet `working` session falls back to idle after 3 minutes (`AGENTLAMP_WORKING_TTL_S`) — a turn whose `stop` event was lost no longer pins the lamp. CodeBuddy sessions stay alive past that limit through a heartbeat (below), so the TTL is only a failsafe there. `error` and `attention` sessions drop after 15 minutes.
-3. The bridge scans for the BLE name `AgentLamp` and writes three bytes to one GATT characteristic. The board notifies the same three bytes back.
+2. [bridge.py](bridge.py) keeps a set of session ids per app. The byte it sends is the strongest state among that app’s sessions: attention, then error, then working, then idle. A quiet `working` session falls back to idle after 3 minutes (`AGENTLAMP_WORKING_TTL_S`). Each app refreshes a live turn with a heartbeat, so the TTL is only the failsafe if that heartbeat dies. An explicit idle closes the session: a late heartbeat or a command that finishes afterwards cannot open it again. A newer event can. `error` and `attention` drop after 15 minutes unless a live card or heartbeat is still refreshing them.
+3. The bridge scans for the BLE name `AgentLamp` and writes three bytes to one GATT characteristic. The board notifies the same three bytes back. The bridge writes again when that echo disagrees, and at least every 2 seconds, so a dropped update does not stick until the next change.
 
 The ESP32-S3 has BLE 5 only. Classic Bluetooth serial is not available, so the Mac must use CoreBluetooth. The bridge does that through Python `bleak`. Only one bridge can hold the connection. A second Mac must stop the first bridge before it connects.
 
@@ -69,26 +69,26 @@ Hooks return immediately and do not approve or block the agent. If the bridge is
 
 **Cursor** (`~/.cursor/hooks.json`, user-level, so every workspace counts):
 
-- `beforeSubmitPrompt` sets working.
-- `stop` sets idle, or error when `status` is `error`.
-- `beforeShellExecution` and `beforeMCPExecution` are observation-only; they fire as execution begins and do not identify an approval card. `afterShellExecution`, `afterMCPExecution`, and `postToolUseFailure` return the session to working.
+- `beforeSubmitPrompt` sets working and starts a heartbeat, so a long think does not fall idle at 3 minutes. `stop` stops that heartbeat and sets idle, or error when `status` is `error`.
+- `beforeShellExecution` and `beforeMCPExecution` refresh the open turn. They do not mean an approval card. `afterShellExecution`, `afterMCPExecution`, and `postToolUseFailure` refresh a turn that is still open: they do not clear an approval card, and they do not bring back a turn `stop` already closed.
 - `preToolUse` / `postToolUse` for the tool name `AskQuestion` set attention, then working again.
-- The Mac bridge follows current `renderer.log` files. Cursor logs `user-approval-requested` with the composer id when its native approval card appears, and `agent-loop-resumed` when the user answers; these set attention and working respectively. Existing logs are opened at EOF so restarting the bridge never replays an old card. The bridge must already be running when the approval appears; an approval that was already open during a bridge restart is intentionally not restored. This works for local and SSH-remote workspaces because the approval UI and renderer log live on the Mac.
+- The Mac bridge follows current `renderer.log` files. `agent-loop` is working, `user-approval-requested` is attention, `agent-loop-resumed` is working, and `generation-ended` is idle. Each line keeps the time it was logged, so a line read late cannot override a newer transition. The first time a file is seen, the bridge applies the latest line for each composer, which restores a turn or a card that was already open. While a card is still the latest line it is refreshed every 25 seconds, for at most 12 hours. A partial line is held until its newline arrives. This works for local and SSH-remote workspaces because the approval UI and the renderer log live on the Mac.
 
 Cursor has no public hook that means “an approval card is on screen,” so command duration is never guessed as attention. The renderer-log lifecycle is an internal Cursor 3.27.6 signal and may need adjustment if Cursor changes its log format. Explicit `AskQuestion` calls still report attention. A reply that merely ends with a question mark is a finished turn, so the lamp goes idle. Cloud agents and Tab autocomplete do not move the lamp. Docs: [cursor.com/docs/hooks](https://cursor.com/docs/hooks).
 
 **CodeBuddy** (`~/.codebuddy/settings.json`, hooks beta since v1.16):
 
-- `UserPromptSubmit` sets working and starts a per-session heartbeat. CodeBuddy can run a single tool for many minutes without emitting any hook event, so the heartbeat re-posts working every 30 s (`AGENTLAMP_HEARTBEAT_INTERVAL_S`) until `Stop`; without it, a long tool expired to idle at the bridge's 3-minute working TTL while it was still running. Heartbeat posts refresh the session without downgrading an attention or error state. The heartbeat self-terminates after 12 h (`AGENTLAMP_HEARTBEAT_MAX_S`) so a crashed agent cannot pin the lamp forever, and `AGENTLAMP_HEARTBEAT=0` disables it.
-- CodeBuddy emits tool events for parent and child/subagent session ids but reports `Stop` only for the parent. `Stop` therefore stops every CodeBuddy heartbeat and clears every CodeBuddy session, preventing an orphaned child session from pinning the lamp at working. A child that genuinely keeps working re-registers through its next tool hook.
-- `Notification` runs without a matcher so every type reaches the hook; `permission_prompt`, `idle_prompt`, and `elicitation_dialog` set attention, other types are ignored. The IDE build defines these notification calls but never invokes them, so do not rely on `Notification` for approval cards in the IDE.
-- `PreToolUse` sets working (never attention, because the IDE does not distinguish “about to execute” from “waiting for approval”) and restarts the heartbeat if it died. `PostToolUse` returns to working.
+- `UserPromptSubmit` sets working and starts a per-session heartbeat. CodeBuddy can run a single tool for many minutes without emitting any hook event, so the heartbeat re-posts working every 30 s (`AGENTLAMP_HEARTBEAT_INTERVAL_S`) until `Stop`. A heartbeat refreshes the session and may raise it to attention, and it does not recreate a session `Stop` closed. It can recreate one that merely expired. The heartbeat self-terminates after 12 h (`AGENTLAMP_HEARTBEAT_MAX_S`) so a crashed agent cannot pin the lamp forever, and `AGENTLAMP_HEARTBEAT=0` disables it. Cursor and Codex use the same heartbeat.
+- CodeBuddy emits tool events for parent and child/subagent session ids but reports `Stop` only for the parent. `Stop` therefore stops every CodeBuddy heartbeat, clears every CodeBuddy session, and tells the log watcher to drop dialogs it was holding. A child that genuinely keeps working re-registers through its next tool hook. A tool hook that was already in flight is older than `Stop` and is ignored.
+- `Notification` runs without a matcher so every type reaches the hook; `permission_prompt`, `idle_prompt`, and `elicitation_dialog` set attention, other types are ignored. The IDE build defines these notification calls but never invokes them (zero recorded calls), so the approval dialog is detected from the extension log instead.
+- The prompt/tool hooks also start a detached log watcher (`AGENTLAMP_CODEBUDDY_WATCHER=0` disables it). CodeBuddy's extension log (`Tencent-Cloud.coding-copilot` output, locally or in `~/.codebuddy-server-cn` over SSH) records `Session <id> state: running → waiting_user_input` when an approval dialog appears, `waiting_user_input → running` when the user answers, and `running → completed` at the end; the watcher maps these to attention, working, and idle for that exact session. It re-posts attention every 25 s while a dialog stays unanswered, for at most 12 hours. The first time a log is seen, the latest line for each session is applied, so a dialog that is already open is restored. A partial line is held until its newline arrives. Like the Cursor renderer signal, this log format is internal and may need adjustment if CodeBuddy changes it.
+- `PreToolUse` and `PostToolUse` are activity, not a new state assignment. They keep a long tool from expiring and can reopen a child session after `Stop`, and they do not downgrade an open approval. The extension log is what leaves attention.
 - Every hook invocation is appended to `$TMPDIR/agentlamp-hooks.log` (256 KB cap) so silent surfaces are easy to diagnose. Docs: [codebuddy.ai/docs/cli/hooks](https://www.codebuddy.ai/docs/cli/hooks).
 
 **Codex** (`~/.codex/hooks.json`), not the normal ChatGPT desktop chat:
 
-- `UserPromptSubmit` sets working. `Stop` sets idle.
-- `PermissionRequest` sets attention and returns no decision, so Codex still shows its own approval prompt. `PostToolUse` or `Stop` clears it.
+- `UserPromptSubmit` sets working and starts a heartbeat. `Stop` stops that heartbeat and sets idle.
+- `PermissionRequest` sets attention and returns no decision, so Codex still shows its own approval prompt. `PreToolUse` runs before that dialog: it refreshes working and starts the heartbeat, and the later permission event still wins. `PostToolUse` sets working when it fires. Codex does not emit a hook at the moment the user allows a command, so an approved command stays on attention until `PostToolUse` or `Stop`.
 
 Codex skips a new hook until you trust it with `/hooks`. The violet LED means Codex. The regular ChatGPT window has no documented busy signal. Docs: [developers.openai.com/codex/hooks](https://developers.openai.com/codex/hooks).
 
@@ -141,7 +141,7 @@ Allow Bluetooth for the terminal or Python process when macOS asks. Leave the pr
 
 Each app has Auto, Idle, Working, Needs you, and Error. Auto follows the hooks. The other four override that app until you choose Auto again. `--terminal` skips the menu and logs in the shell.
 
-`GET http://127.0.0.1:8765/status` returns the link and the three states, the live sessions behind them, how long since each app's last hook event, and the bytes the board last echoed. `POST /event` with `{"app","session","state"}` is what the hooks send. An idle event with `"session":"*"` clears every session for that app; the bridge rejects `*` for non-idle states. A `"heartbeat": true` flag on a working event refreshes that session's timestamp without changing its state, creating it as working if it had already expired. `POST /override` with `{"app","state"}` sets a manual state; `state: null` clears it.
+`GET http://127.0.0.1:8765/status` returns the link and the three states, the live sessions behind them, how long since each app's last hook event, and the bytes the board last echoed. `POST /event` with `{"app","session","state","ts"}` is what the hooks send. `ts` is when the event happened. An older `ts` is ignored. An idle event with `"session":"*"` clears every session for that app; the bridge rejects `*` for non-idle states. `"heartbeat": true` refreshes a live session, may raise its rank, and may recreate one that expired, but not one that was explicitly closed. `"refresh": true` bumps the TTL of a session that still exists and never downgrades it. `"activity": true` reports a running tool: it may reopen a closed session when `ts` is newer, and it does not downgrade attention or error. `POST /override` with `{"app","state"}` sets a manual state; `state: null` clears it.
 
 The icon in the menu bar is a plain template PNG. It lives in [lamp_icon.png](lamp_icon.png); [tools/make_icon.py](tools/make_icon.py) regenerates it. To check the state logic without hardware, run `python3 -m unittest discover -s AgentLamp/tests -p "test_*.py"`.
 
@@ -181,6 +181,7 @@ Codex, `~/.codex/hooks.json`:
 - `UserPromptSubmit` → `codex prompt`
 - `Stop` → `codex stop`
 - `PermissionRequest` → `codex permission`
+- `PreToolUse` → `codex pre-tool`
 - `PostToolUse` → `codex post-tool`
 
 Then run `/hooks` in Codex and trust the AgentLamp hook. Restart Cursor if a new prompt does not move the lamp.
@@ -210,9 +211,9 @@ Notes:
 
 - The remote needs Python 3 (the hook is standard library only) and the chosen remote port (18765 in the example) free. A busy port logs an SSH warning; the session itself is unaffected, but AgentLamp events cannot cross that failed tunnel.
 - Remote sessions report with their own session ids and merge with local ones; the strongest state still wins.
-- CodeBuddy IDE currently does not emit useful `Notification` events for permission cards. Over SSH from the IDE you get reliable working and idle states, but permission prompts may not produce an attention blink; the CodeBuddy CLI can emit the documented notification types.
+- CodeBuddy IDE does not emit `Notification` events for permission cards, but the log watcher runs on the remote and reads the server extension log there, so IDE approval dialogs over SSH do produce an attention blink; the watcher posts through the same tunnel as the hooks.
 - Without a tunnel, run the bridge on `AGENTLAMP_HOST=0.0.0.0` and point the remote hook at the Mac with `AGENTLAMP_BRIDGE=http://<mac-ip>:8765/event`. That exposes the bridge on the network; prefer the tunnel.
-- If the tunnel drops, remote hooks fail after 0.4 s and the agent continues. Heartbeat posts fail the same way, so a CodeBuddy working session falls back to idle after 3 minutes without a tunnel; error and attention sessions expire after 15 minutes. When the tunnel returns, the still-running heartbeat resumes refreshing the session.
+- If the tunnel drops, remote hooks fail after 0.4 s and the agent continues. Heartbeat and watcher posts fail the same way, so a working session falls back to idle after 3 minutes without a tunnel; error and attention sessions expire after 15 minutes. When the tunnel returns, the still-running heartbeat resumes refreshing the session, and the watcher re-posts any dialog that is still unanswered.
 
 ### Another Mac
 

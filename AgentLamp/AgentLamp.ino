@@ -14,6 +14,7 @@
 
 #include <Arduino.h>
 #include <cstring>
+#include "freertos/FreeRTOS.h"
 #include <BLE2902.h>
 #include <BLEDevice.h>
 #include <BLEServer.h>
@@ -52,6 +53,32 @@ volatile bool stateDirty = false;
 volatile bool clientConnected = false;
 volatile bool restartAdvertising = false;
 volatile bool linkDirty = false;
+// BLE callbacks run on the other core. noInterrupts() does not keep that
+// task out of pendingState, so the three bytes and the flag share a spinlock.
+portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
+
+void stagePending(const uint8_t data[3]) {
+  portENTER_CRITICAL(&stateMux);
+  pendingState[0] = data[0];
+  pendingState[1] = data[1];
+  pendingState[2] = data[2];
+  stateDirty = true;
+  portEXIT_CRITICAL(&stateMux);
+}
+
+bool takePending(uint8_t out[3]) {
+  portENTER_CRITICAL(&stateMux);
+  if (!stateDirty) {
+    portEXIT_CRITICAL(&stateMux);
+    return false;
+  }
+  out[0] = pendingState[0];
+  out[1] = pendingState[1];
+  out[2] = pendingState[2];
+  stateDirty = false;
+  portEXIT_CRITICAL(&stateMux);
+  return true;
+}
 
 BLECharacteristic *statusChar = nullptr;
 bool bootWasHigh = true;
@@ -151,11 +178,12 @@ class ServerCallbacks : public BLEServerCallbacks {
 class StatusCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *characteristic) override {
     if (characteristic->getLength() < 3) return;
+    // A write means a client is actually connected, including when the
+    // connect callback was missed and the lamp would otherwise breathe.
+    clientConnected = true;
     const uint8_t *data = characteristic->getData();
-    pendingState[0] = data[0];
-    pendingState[1] = data[1];
-    pendingState[2] = data[2];
-    stateDirty = true;
+    const uint8_t staged[3] = {data[0], data[1], data[2]};
+    stagePending(staged);
   }
 };
 
@@ -293,13 +321,8 @@ void setup() {
 }
 
 void loop() {
-  if (stateDirty) {
-    noInterrupts();
-    uint8_t next[3] = {pendingState[0], pendingState[1], pendingState[2]};
-    stateDirty = false;
-    interrupts();
-    applyState(next, "ble");
-  }
+  uint8_t next[3];
+  if (takePending(next)) applyState(next, "ble");
 
   if (restartAdvertising) {
     restartAdvertising = false;
