@@ -77,6 +77,12 @@ CURSOR_LOG_RULES = (
     ),
 )
 LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} [0-9:.]+)")
+# Remote agents release the generation wakelock and then keep saving.
+# Those saves are the only working signal until they stop.
+CURSOR_CHECKPOINT_RE = re.compile(
+    r"renderer conversation root write session=([A-Za-z0-9-]+) "
+    r"reason=agent_checkpoint\b"
+)
 
 
 class LampState:
@@ -94,11 +100,16 @@ class LampState:
         self._hb_block = {app: set() for app in APPS}
         self._hb_open = {app: set() for app in APPS}
         self._sealed = {app: False for app in APPS}
+        # Approval cards seen in the renderer log, session -> log timestamp.
+        # A hook stop can race the log line; it must not hide a card the log
+        # still has open.
+        self._cards = {app: {} for app in APPS}
+        self._log_wall = {app: {} for app in APPS}
         self._seq = 0
         self.linked = False
         self.echo = b""
 
-    def event(self, app, session, state, heartbeat=False, refresh=False, activity=False, ts=None):
+    def event(self, app, session, state, heartbeat=False, refresh=False, activity=False, ts=None, log=False):
         """Record one session transition.
 
         ``ts`` is the wall time the event happened, not when it arrived.
@@ -126,7 +137,7 @@ class LampState:
         now = time.monotonic()
         with self._lock:
             wall = self._coerce_wall(ts)
-            self._apply(app, session, state, now, wall, heartbeat, refresh, activity)
+            self._apply(app, session, state, now, wall, heartbeat, refresh, activity, log)
             self._expire(now)
         return True
 
@@ -143,8 +154,16 @@ class LampState:
         self._seq += 1
         return time.time() + self._seq * 1e-6
 
-    def _apply(self, app, session, state, now, wall, heartbeat, refresh, activity):
+    def _apply(self, app, session, state, now, wall, heartbeat, refresh, activity, log):
         bucket = self._sessions[app]
+        if log:
+            self._apply_log(app, session, state, bucket, now, wall)
+            return
+        if self._card_open(app, session) and state != "attention":
+            # The approval card is still the latest log line. Hook stop,
+            # shell, and working heartbeats must not cover it.
+            self._touch(app, session, bucket, now)
+            return
         if state == "idle":
             self._apply_idle(app, session, bucket, now, wall)
             return
@@ -161,6 +180,40 @@ class LampState:
             return
         self._assign(app, session, state, now, wall)
 
+    def _apply_log(self, app, session, state, bucket, now, wall):
+        """Apply one renderer-log transition, ordered only against the log."""
+        prev = self._log_wall[app].get(session)
+        if prev is not None and wall < prev:
+            return
+        self._log_wall[app][session] = wall
+        if state == "attention":
+            self._cards[app][session] = wall
+            self._assign(app, session, state, now, wall)
+            return
+        self._cards[app].pop(session, None)
+        if state == "idle":
+            # Log order already won, so a hook wall stamped a moment later
+            # must not keep the finished generation alive.
+            bucket.pop(session, None)
+            prev = self._closed_wall[app].get(session)
+            self._closed_wall[app][session] = wall if prev is None else max(prev, wall)
+            self._hb_block[app].add(session)
+            self._hb_open[app].discard(session)
+            self._last_event[app] = now
+            return
+        self._assign(app, session, state, now, wall)
+
+    def _card_open(self, app, session):
+        return session in self._cards[app]
+
+    def _touch(self, app, session, bucket, now):
+        current = bucket.get(session)
+        if current is None:
+            return
+        state, _seen, wall = _parts(current)
+        bucket[session] = (state, now, wall)
+        self._last_event[app] = now
+
     def _apply_idle(self, app, session, bucket, now, wall):
         if session == "*":
             prev = self._app_closed_wall[app]
@@ -169,6 +222,7 @@ class LampState:
             self._app_closed_wall[app] = wall
             for key in bucket:
                 self._closed_wall[app][key] = wall
+            self._cards[app].clear()
             bucket.clear()
             self._sealed[app] = True
             self._hb_open[app].clear()
@@ -245,6 +299,39 @@ class LampState:
         self._hb_block[app].discard(session)
         self._hb_open[app].add(session)
         self._last_event[app] = now
+
+    def note_cursor_checkpoint(self, session, ts):
+        """A composer saved again after its generation wakelock was released.
+
+        That save means the turn is still working. An open approval card,
+        an error, or a newer explicit close stays as it is.
+        """
+        if not session:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            wall = self._coerce_wall(ts)
+            app = "cursor"
+            prev = self._log_wall[app].get(session)
+            if prev is not None and wall < prev:
+                return True
+            closed = self._closed_wall[app].get(session)
+            if closed is not None and wall <= closed:
+                return True
+            app_closed = self._app_closed_wall[app]
+            if app_closed is not None and wall <= app_closed:
+                return True
+            self._log_wall[app][session] = wall
+            bucket = self._sessions[app]
+            current = bucket.get(session)
+            if self._card_open(app, session) or (
+                current is not None and RANK[_parts(current)[0]] > RANK["working"]
+            ):
+                self._touch(app, session, bucket, now)
+            else:
+                self._assign(app, session, "working", now, wall)
+            self._expire(now)
+        return True
 
     def set_override(self, app, state):
         if app not in APPS:
@@ -356,6 +443,80 @@ def log_line_epoch(line):
     return None
 
 
+def cursor_checkpoint(line):
+    """Return ``(session, wall_ts)`` for one renderer checkpoint line."""
+    match = CURSOR_CHECKPOINT_RE.search(line)
+    if not match:
+        return None
+    return match.group(1), log_line_epoch(line)
+
+
+def fold_cursor_snapshot(lines, now_wall):
+    """One action per composer from a backlog of renderer lines.
+
+    Each action is ``(session, state, wall, kind)``. ``kind`` is ``"log"``
+    for a wakelock line, or ``"checkpoint"`` when a remote turn kept saving
+    after ``generation-ended``. An approval card wins over a later
+    checkpoint. A checkpoint older than the working TTL is not restored.
+    A working or attention line older than the 12-hour hold is not
+    restored either: a generation that never logged its end must not
+    keep the lamp on for another 12 hours.
+    """
+    order = []
+    lifecycle = {}
+    checkpoint = {}
+    for line in lines:
+        event = cursor_log_event(line)
+        if event is not None and event[2] is not None:
+            session, state, ts = event
+            if session not in lifecycle and session not in checkpoint:
+                order.append(session)
+            lifecycle[session] = (state, ts)
+            continue
+        found = cursor_checkpoint(line)
+        if found is None or found[1] is None:
+            continue
+        session, ts = found
+        if session not in lifecycle and session not in checkpoint:
+            order.append(session)
+        checkpoint[session] = ts
+    actions = []
+    for session in order:
+        life = lifecycle.get(session)
+        stamp = checkpoint.get(session)
+        fresh = (
+            stamp is not None
+            and now_wall - stamp < WORKING_TIMEOUT_S
+            and (life is None or (life[0] == "idle" and stamp > life[1]))
+        )
+        if (
+            life is not None
+            and life[0] == "attention"
+            and _cursor_lifecycle_current(life[0], life[1], now_wall)
+        ):
+            actions.append((session, "attention", life[1], "log"))
+            continue
+        if fresh:
+            actions.append((session, "working", stamp, "checkpoint"))
+            continue
+        if life is not None and _cursor_lifecycle_current(life[0], life[1], now_wall):
+            actions.append((session, life[0], life[1], "log"))
+    return actions
+
+
+def _cursor_lifecycle_current(state, ts, now_wall):
+    """True for idle, and for a working or attention line still inside the hold.
+
+    Idle is always applied so an old close stays on record. A working or
+    attention line older than ``ATTENTION_HOLD_S`` belongs to a Cursor
+    session that is gone; restoring it would pin the lamp until the hold
+    expired again.
+    """
+    if state == "idle":
+        return True
+    return now_wall - ts < ATTENTION_HOLD_S
+
+
 def cursor_log_event(line):
     """Return ``(session, state, wall_ts)`` for one Cursor wakelock line.
 
@@ -441,12 +602,96 @@ class LogTail:
         return text.splitlines(keepends=True), history
 
 
+def update_cursor_holds(working, attention, session, state, now, log_ts=None):
+    """Track generations the log still considers open.
+
+    A chat emits ``agent-loop`` once when it starts and then nothing for
+    minutes. Two such chats both expire at the working TTL and the lamp
+    goes idle while they are still running. Holding them here lets the
+    watcher refresh each one until ``generation-ended`` or a real stop.
+    Attention keeps the log timestamp so a refresh can put the card back
+    without outranking a later resume line.
+    """
+    if state == "working":
+        working[session] = (now, now)
+        attention.pop(session, None)
+    elif state == "attention":
+        prev = attention.get(session)
+        opened = prev[0] if prev else now
+        stamp = log_ts if log_ts is not None else (prev[2] if prev and len(prev) > 2 else None)
+        attention[session] = (opened, now, stamp)
+        working.pop(session, None)
+    else:
+        working.pop(session, None)
+        attention.pop(session, None)
+
+
+def due_hold_refreshes(holds, now, interval, limit):
+    """Return sessions whose open generation should be refreshed."""
+    due = []
+    for session, item in list(holds.items()):
+        opened, refreshed = item[0], item[1]
+        if now - opened > limit:
+            holds.pop(session, None)
+            continue
+        if now - refreshed > interval:
+            due.append(session)
+            holds[session] = (opened, now) + tuple(item[2:])
+    return due
+
+
+def cursor_log_session(path):
+    """Return the Cursor launch directory that contains one renderer log."""
+    return os.path.dirname(os.path.dirname(path))
+
+
+def active_cursor_renderer_logs(log_dir=None):
+    """Renderer logs for the Cursor launch that wrote most recently.
+
+    ``logs/*/window*/renderer.log`` also matches launches from earlier
+    days. Folding those restored generations whose ``generation-ended``
+    line never arrived, and the 12-hour hold then kept the lamp working.
+    """
+    root = log_dir or os.path.expanduser(
+        "~/Library/Application Support/Cursor/logs"
+    )
+    paths = glob.glob(os.path.join(root, "*", "window*", "renderer.log"))
+    newest_mtime = None
+    newest_session = None
+    grouped = {}
+    for path in paths:
+        session = cursor_log_session(path)
+        grouped.setdefault(session, []).append(path)
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        if newest_mtime is None or mtime > newest_mtime:
+            newest_mtime = mtime
+            newest_session = session
+    if newest_session is None:
+        return []
+    return grouped.get(newest_session, [])
+
+
 def watch_cursor_logs():
     """Follow Cursor renderer logs and keep the lamp on the latest generation."""
     tail = LogTail()
-    pending = {}  # session -> (opened, last refresh), monotonic
+    working = {}  # session -> (opened, last refresh), monotonic
+    attention = {}
+    session = None
     while True:
-        paths = set(glob.glob(CURSOR_LOG_GLOB))
+        paths = set(active_cursor_renderer_logs())
+        current = cursor_log_session(next(iter(paths))) if paths else None
+        if current != session:
+            # A new Cursor launch must not keep refreshing composers that
+            # only exist in the previous launch's log.
+            if session is not None:
+                working.clear()
+                attention.clear()
+                for stale in list(tail.offset):
+                    tail.drop(stale)
+            session = current
         for stale in set(tail.offset) - paths:
             tail.drop(stale)
         for path in paths:
@@ -454,27 +699,41 @@ def watch_cursor_logs():
                 lines, history = tail.poll(path)
             except OSError:
                 continue
+            now = time.monotonic()
+            now_wall = time.time()
             if history:
-                events = latest_log_events(lines, cursor_log_event)
+                actions = fold_cursor_snapshot(lines, now_wall)
             else:
-                events = [event for event in (cursor_log_event(line) for line in lines) if event]
-            for session, state, ts in events:
-                LAMP.event("cursor", session, state, ts=ts)
-                if state == "attention":
-                    opened = pending.get(session, (time.monotonic(),))[0]
-                    pending[session] = (opened, time.monotonic())
-                else:
-                    pending.pop(session, None)
+                actions = []
+                for line in lines:
+                    event = cursor_log_event(line)
+                    if event is not None and event[2] is not None:
+                        actions.append((*event, "log"))
+                        continue
+                    found = cursor_checkpoint(line)
+                    if found is not None and found[1] is not None:
+                        actions.append((found[0], "working", found[1], "checkpoint"))
+            for session, state, ts, kind in actions:
+                if kind == "checkpoint":
+                    # Do not arm the 12-hour hold. The next save is the
+                    # refresh; three quiet minutes means the turn is over.
+                    LAMP.note_cursor_checkpoint(session, ts)
+                    continue
+                LAMP.event("cursor", session, state, ts=ts, log=True)
+                update_cursor_holds(working, attention, session, state, now, ts)
         now = time.monotonic()
-        for session, (opened, refreshed) in list(pending.items()):
-            if now - opened > ATTENTION_HOLD_S:
-                pending.pop(session, None)
-                continue
-            if now - refreshed > ATTENTION_REFRESH_S:
-                # Heartbeat: extend a card that is still open, and do not
-                # recreate one that Stop already closed.
-                LAMP.event("cursor", session, "attention", heartbeat=True)
-                pending[session] = (opened, now)
+        for session in due_hold_refreshes(
+            working, now, ATTENTION_REFRESH_S, ATTENTION_HOLD_S
+        ):
+            # Do not recreate a session Stop or generation-ended already closed.
+            LAMP.event("cursor", session, "working", heartbeat=True)
+        for session in due_hold_refreshes(
+            attention, now, ATTENTION_REFRESH_S, ATTENTION_HOLD_S
+        ):
+            stamp = attention.get(session, (None, None, None))[2]
+            # Re-post the same log line. A hook stop that raced the card
+            # cannot keep the session closed, and a later resume still wins.
+            LAMP.event("cursor", session, "attention", ts=stamp, log=True)
         time.sleep(0.5)
 
 

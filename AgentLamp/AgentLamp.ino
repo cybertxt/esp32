@@ -104,13 +104,10 @@ void showColor(uint8_t r, uint8_t g, uint8_t b) {
   digitalWrite(FALLBACK_LED_PIN, (r + g + b) > 0 ? HIGH : LOW);
 }
 
-// Brightest lit level. This is the dim end of the old working pulse,
-// used for blinks, the working glow, and the error light.
-constexpr uint8_t DIM = 40;
-
+// APP_COLOR is already the dim level. Scaling it by DIM/255 again crushed
+// a working pulse to a few counts, which read as the dark idle heartbeat.
 void showDim(const Color &color) {
-  showColor((uint8_t)(color.r * DIM / 255), (uint8_t)(color.g * DIM / 255),
-            (uint8_t)(color.b * DIM / 255));
+  showColor(color.r, color.g, color.b);
 }
 
 void beep() {
@@ -298,7 +295,8 @@ void paint(uint32_t now) {
 
   const uint32_t phase = now % 1600;
   const uint32_t tri = phase < 800 ? phase : 1600 - phase;
-  const uint16_t scale = 20 + (tri * 20 / 800);
+  // Pulse between about 40% and 100% of the dim app color.
+  const uint16_t scale = 100 + (tri * 155 / 800);
   showColor((uint8_t)(color.r * scale / 255), (uint8_t)(color.g * scale / 255),
             (uint8_t)(color.b * scale / 255));
 }

@@ -239,6 +239,60 @@ class LampStateTests(unittest.TestCase):
         lamp.event("codex", "c", "idle", ts=250)
         self.assertEqual(lamp.snapshot()["apps"]["codex"], "working")
 
+    def test_hook_stop_does_not_hide_an_open_approval_card(self):
+        lamp = bridge.LampState()
+        lamp.event("cursor", "chat-a", "working", ts=100, log=True)
+        lamp.event("cursor", "chat-b", "working", ts=110, log=True)
+        # The stop hook can be timestamped after the approval line and still
+        # arrive first. The card has to win, including for a second chat.
+        lamp.event("cursor", "chat-a", "idle", ts=250)
+        lamp.event("cursor", "chat-a", "attention", ts=200, log=True)
+        lamp.event("cursor", "chat-a", "idle", ts=260)
+        lamp.event("cursor", "chat-a", "working", heartbeat=True, ts=270)
+        self.assertEqual(lamp.snapshot()["apps"]["cursor"], "attention")
+        # The other chat is still working, and answering the card returns
+        # only that chat to working.
+        lamp.event("cursor", "chat-a", "working", ts=300, log=True)
+        snap = lamp.snapshot()
+        self.assertEqual(snap["apps"]["cursor"], "working")
+        states = {item["session"]: item["state"] for item in snap["sessions"]["cursor"]}
+        self.assertEqual(states["chat-a"], "working")
+        self.assertEqual(states["chat-b"], "working")
+        lamp.event("cursor", "chat-a", "idle", ts=400, log=True)
+        states = {item["session"]: item["state"] for item in lamp.snapshot()["sessions"]["cursor"]}
+        self.assertNotIn("chat-a", states)
+        self.assertEqual(states["chat-b"], "working")
+
+    def test_older_approval_does_not_override_resume(self):
+        lamp = bridge.LampState()
+        lamp.event("cursor", "chat-a", "attention", ts=200, log=True)
+        lamp.event("cursor", "chat-a", "working", ts=300, log=True)
+        self.assertTrue(lamp.event("cursor", "chat-a", "attention", ts=200, log=True))
+        self.assertEqual(lamp.snapshot()["apps"]["cursor"], "working")
+
+    def test_two_working_sessions_stay_working_when_one_is_refreshed(self):
+        lamp = bridge.LampState()
+        lamp.event("cursor", "chat-a", "working", ts=100)
+        lamp.event("cursor", "chat-b", "working", ts=110)
+        with lamp._lock:
+            for key in ("chat-a", "chat-b"):
+                state, _seen, wall = lamp._sessions["cursor"][key]
+                lamp._sessions["cursor"][key] = (
+                    state,
+                    time.monotonic() - bridge.WORKING_TIMEOUT_S - 5,
+                    wall,
+                )
+        # A refresh for one open generation must not drop the other, and
+        # the refreshed one must not expire on this same call.
+        self.assertTrue(
+            lamp.event("cursor", "chat-a", "working", heartbeat=True, ts=200)
+        )
+        snap = lamp.snapshot()
+        self.assertEqual(snap["apps"]["cursor"], "working")
+        labels = [item["session"] for item in snap["sessions"]["cursor"]]
+        self.assertIn("chat-a", labels)
+        self.assertNotIn("chat-b", labels)
+
     def test_modes_are_exclusive_and_cannot_idle(self):
         lamp = bridge.LampState()
         self.assertFalse(
@@ -320,6 +374,165 @@ class CursorLogTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0][0], "abc")
         self.assertEqual(events[0][1], "idle")
+
+    def test_checkpoint_line_maps_to_a_session(self):
+        line = (
+            "2026-12-01 16:31:54.727 [info] [composer] renderer conversation "
+            "root write session=484f8c1d-471a-4192-8450-1a75c25d418d "
+            "reason=agent_checkpoint hostOwned=unknown fields=turns:changed:1->1\n"
+        )
+        session, ts = bridge.cursor_checkpoint(line)
+        self.assertEqual(session, "484f8c1d-471a-4192-8450-1a75c25d418d")
+        self.assertAlmostEqual(ts, bridge.log_line_epoch(line))
+        other = line.replace("agent_checkpoint", "user_edit")
+        self.assertIsNone(bridge.cursor_checkpoint(other))
+
+    def test_checkpoint_after_generation_end_is_working(self):
+        lamp = bridge.LampState()
+        ended = bridge.log_line_epoch(
+            "2026-12-01 15:39:15.919 [info] Released wakelock "
+            'reason="generation-ended" composerId=remote-a\n'
+        )
+        later = bridge.log_line_epoch(
+            "2026-12-01 16:31:54.727 [info] [composer] renderer conversation "
+            "root write session=remote-a reason=agent_checkpoint\n"
+        )
+        lamp.event("cursor", "remote-a", "idle", ts=ended, log=True)
+        self.assertEqual(lamp.snapshot()["apps"]["cursor"], "idle")
+        lamp.note_cursor_checkpoint("remote-a", later)
+        lamp.note_cursor_checkpoint("remote-b", later)
+        snap = lamp.snapshot()
+        self.assertEqual(snap["apps"]["cursor"], "working")
+        states = {item["session"]: item["state"] for item in snap["sessions"]["cursor"]}
+        self.assertEqual(states["remote-a"], "working")
+        self.assertEqual(states["remote-b"], "working")
+        # The ended line is older than the checkpoint, so it cannot re-idle.
+        lamp.event("cursor", "remote-a", "idle", ts=ended, log=True)
+        states = {
+            item["session"]: item["state"]
+            for item in lamp.snapshot()["sessions"]["cursor"]
+        }
+        self.assertEqual(states["remote-a"], "working")
+
+    def test_checkpoint_does_not_cover_an_approval_card(self):
+        lamp = bridge.LampState()
+        lamp.event("cursor", "remote-a", "attention", ts=200, log=True)
+        lamp.note_cursor_checkpoint("remote-a", 210)
+        self.assertEqual(lamp.snapshot()["apps"]["cursor"], "attention")
+        lamp.event("cursor", "remote-a", "working", ts=300, log=True)
+        self.assertEqual(lamp.snapshot()["apps"]["cursor"], "working")
+
+    def test_checkpoint_older_than_a_close_stays_idle(self):
+        lamp = bridge.LampState()
+        lamp.event("cursor", "remote-a", "idle", ts=300, log=True)
+        lamp.note_cursor_checkpoint("remote-a", 250)
+        self.assertEqual(lamp.snapshot()["apps"]["cursor"], "idle")
+        lamp.event("cursor", "remote-a", "working", ts=100, log=True)
+        lamp.event("cursor", "remote-a", "idle", ts=400)
+        lamp.note_cursor_checkpoint("remote-a", 350)
+        self.assertEqual(lamp.snapshot()["apps"]["cursor"], "idle")
+
+    def test_snapshot_restores_two_remote_turns_and_keeps_a_card(self):
+        now = bridge.log_line_epoch("2026-12-01 16:32:00.000 placeholder\n")
+        lines = [
+            '2026-12-01 15:39:15.919 [info] Released wakelock id=62 '
+            'reason="generation-ended" composerId=remote-a\n',
+            "2026-12-01 16:31:54.727 [info] [composer] renderer conversation "
+            "root write session=remote-a reason=agent_checkpoint fields=x\n",
+            '2026-12-01 15:59:34.559 [info] Released wakelock id=65 '
+            'reason="generation-ended" composerId=remote-b\n',
+            "2026-12-01 16:31:57.123 [info] [composer] renderer conversation "
+            "root write session=remote-b reason=agent_checkpoint fields=x\n",
+            '2026-12-01 16:31:00.000 [info] Released wakelock id=9 '
+            'reason="user-approval-requested" composerId=remote-c\n',
+            "2026-12-01 16:31:10.000 [info] [composer] renderer conversation "
+            "root write session=remote-c reason=agent_checkpoint fields=x\n",
+            '2026-12-01 15:47:58.926 [info] Released wakelock id=63 '
+            'reason="generation-ended" composerId=remote-d\n',
+            "2026-12-01 15:47:58.593 [info] [composer] renderer conversation "
+            "root write session=remote-d reason=agent_checkpoint fields=x\n",
+        ]
+        actions = bridge.fold_cursor_snapshot(lines, now)
+        kinds = {item[0]: item for item in actions}
+        self.assertEqual(kinds["remote-a"][3], "checkpoint")
+        self.assertEqual(kinds["remote-b"][3], "checkpoint")
+        self.assertEqual(kinds["remote-c"][:2], ("remote-c", "attention"))
+        self.assertEqual(kinds["remote-d"][1], "idle")
+        lamp = bridge.LampState()
+        for session, state, ts, kind in actions:
+            if kind == "checkpoint":
+                lamp.note_cursor_checkpoint(session, ts)
+            else:
+                lamp.event("cursor", session, state, ts=ts, log=True)
+        snap = lamp.snapshot()
+        self.assertEqual(snap["apps"]["cursor"], "attention")
+        states = {item["session"]: item["state"] for item in snap["sessions"]["cursor"]}
+        self.assertEqual(states["remote-a"], "working")
+        self.assertEqual(states["remote-b"], "working")
+        self.assertEqual(states["remote-c"], "attention")
+        self.assertNotIn("remote-d", states)
+
+    def test_stale_open_generation_is_not_restored(self):
+        now = bridge.log_line_epoch("2026-12-07 20:00:00.000 placeholder\n")
+        lines = [
+            '2026-12-04 11:44:55.880 [info] Acquired wakelock id=1 '
+            'reason="agent-loop" composerId=old-chat\n',
+            '2026-12-04 11:50:00.000 [info] Released wakelock id=1 '
+            'reason="generation-ended" composerId=closed-chat\n',
+            '2026-12-07 19:00:00.000 [info] Acquired wakelock id=2 '
+            'reason="agent-loop" composerId=live-chat\n',
+            '2026-12-04 12:00:00.000 [info] Released wakelock id=3 '
+            'reason="user-approval-requested" composerId=old-card\n',
+        ]
+        actions = {item[0]: item for item in bridge.fold_cursor_snapshot(lines, now)}
+        self.assertNotIn("old-chat", actions)
+        self.assertNotIn("old-card", actions)
+        self.assertEqual(actions["closed-chat"][1], "idle")
+        self.assertEqual(actions["live-chat"][1], "working")
+
+    def test_active_logs_follow_the_launch_that_wrote_last(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.path.join(tmp, "20261204T114450", "window2_wb1")
+            current = os.path.join(tmp, "20261207T181154", "window1")
+            other = os.path.join(tmp, "20261207T181154", "window2")
+            for path in (old, current, other):
+                os.makedirs(path)
+            old_log = os.path.join(old, "renderer.log")
+            current_log = os.path.join(current, "renderer.log")
+            other_log = os.path.join(other, "renderer.log")
+            for path in (old_log, current_log, other_log):
+                with open(path, "w") as handle:
+                    handle.write("x\n")
+            os.utime(old_log, (1_700_000_000, 1_700_000_000))
+            found = bridge.active_cursor_renderer_logs(tmp)
+            self.assertEqual(set(found), {current_log, other_log})
+
+
+class CursorHoldTests(unittest.TestCase):
+    def test_two_open_generations_refresh_until_one_ends(self):
+        working, attention = {}, {}
+        now = 1000.0
+        bridge.update_cursor_holds(working, attention, "chat-a", "working", now)
+        bridge.update_cursor_holds(working, attention, "chat-b", "working", now)
+        self.assertEqual(set(working), {"chat-a", "chat-b"})
+        due = bridge.due_hold_refreshes(
+            working, now + bridge.ATTENTION_REFRESH_S + 1,
+            bridge.ATTENTION_REFRESH_S, bridge.ATTENTION_HOLD_S,
+        )
+        self.assertEqual(set(due), {"chat-a", "chat-b"})
+        self.assertEqual(set(working), {"chat-a", "chat-b"})
+        bridge.update_cursor_holds(
+            working, attention, "chat-a", "idle", now + 30
+        )
+        self.assertEqual(set(working), {"chat-b"})
+        self.assertEqual(attention, {})
+
+    def test_attention_and_working_holds_do_not_overlap(self):
+        working, attention = {}, {}
+        bridge.update_cursor_holds(working, attention, "chat-a", "working", 1)
+        bridge.update_cursor_holds(working, attention, "chat-a", "attention", 2)
+        self.assertEqual(set(attention), {"chat-a"})
+        self.assertEqual(working, {})
 
 
 class LogTailTests(unittest.TestCase):
